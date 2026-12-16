@@ -1,162 +1,183 @@
-import { Router } from 'express';
-import {
-  analyzePhishingAndPriority,
-  generateSmartReplies,
-  isGeminiConfigured,
-  summarizeEmail,
-  transformEmailDraft,
-} from '../ai.ts';
-import { db, toBool } from '../db.ts';
-import { type AuthenticatedRequest, requireAuth } from '../middleware/auth.ts';
+import { GoogleGenAI } from '@google/genai';
 
-const router = Router();
-router.use(requireAuth);
-
-async function ensureAiEnabled(userId: number): Promise<{ ok: boolean; status?: number; error?: string }> {
-  if (!isGeminiConfigured()) {
-    return {
-      ok: false,
-      status: 503,
-      error: 'AI Smart Features require GEMINI_API_KEY in server secrets.',
-    };
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
   }
-  const sRes = await db.query<{ ai_enabled: unknown }>('SELECT ai_enabled FROM user_settings WHERE user_id = $1', [
-    userId,
-  ]);
-  if (sRes.rows[0] && !toBool(sRes.rows[0].ai_enabled)) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'AI Smart Features are disabled in your Settings.',
-    };
-  }
-  return { ok: true };
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
 }
 
-router.post('/smart-reply', async (req: AuthenticatedRequest, res) => {
-  const gate = await ensureAiEnabled(req.auth!.userId);
-  if (!gate.ok) {
-    res.status(gate.status!).json({ error: gate.error });
-    return;
+export function isGeminiConfigured(): boolean {
+  return Boolean(getGeminiClient());
+}
+
+export async function generateSmartReplies(subject: string, bodyText: string, senderName: string): Promise<string[]> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('GEMINI_NOT_CONFIGURED');
   }
 
-  const { subject, bodyText, senderName } = (req.body || {}) as {
-    subject?: string;
-    bodyText?: string;
-    senderName?: string;
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction:
+      'Generate exactly 3 concise, natural email reply suggestions tailored to the incoming message. Keep each under 25 words.',
+    input: `Sender: ${senderName}\nSubject: ${subject}\nMessage:\n${bodyText.slice(0, 4000)}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          replies: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        required: ['replies'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(interaction.output_text || '{"replies":[]}') as { replies?: string[] };
+  return (parsed.replies || []).slice(0, 3);
+}
+
+export async function summarizeEmail(subject: string, bodyText: string): Promise<{ summary: string; actionItems: string[] }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('GEMINI_NOT_CONFIGURED');
+  }
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction:
+      'Summarize the email clearly in 2-3 sentences and extract concrete action items if any exist.',
+    input: `Subject: ${subject}\n\n${bodyText.slice(0, 8000)}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          summary: { type: 'string' },
+          actionItems: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+        },
+        required: ['summary', 'actionItems'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(interaction.output_text || '{"summary":"","actionItems":[]}') as {
+    summary?: string;
+    actionItems?: string[];
   };
-  if (!bodyText?.trim()) {
-    res.status(400).json({ error: 'Email content is required for smart replies.' });
-    return;
+  return {
+    summary: parsed.summary || '',
+    actionItems: parsed.actionItems || [],
+  };
+}
+
+export async function transformEmailDraft(params: {
+  action: 'grammar' | 'write' | 'translate' | 'tone';
+  text: string;
+  subject?: string;
+  targetLanguage?: string;
+  tone?: string;
+  prompt?: string;
+}): Promise<string> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('GEMINI_NOT_CONFIGURED');
   }
 
-  try {
-    const replies = await generateSmartReplies(subject || '', bodyText, senderName || 'Sender');
-    res.json({ replies });
-  } catch (err) {
-    console.error('AI smart reply error:', err);
-    res.status(502).json({ error: 'Failed to generate smart replies from AI service.' });
-  }
-});
+  let systemInstruction = 'You are an expert email writing assistant. Return only the polished email body text without extra commentary.';
+  let input = params.text;
 
-router.post('/summarize', async (req: AuthenticatedRequest, res) => {
-  const gate = await ensureAiEnabled(req.auth!.userId);
-  if (!gate.ok) {
-    res.status(gate.status!).json({ error: gate.error });
-    return;
-  }
-
-  const { subject, bodyText } = (req.body || {}) as { subject?: string; bodyText?: string };
-  if (!bodyText?.trim()) {
-    res.status(400).json({ error: 'Email content is required to summarize.' });
-    return;
+  if (params.action === 'grammar') {
+    systemInstruction =
+      'Correct all grammar, spelling, and punctuation errors in this email while preserving the sender’s meaning and voice. Return only the corrected text.';
+  } else if (params.action === 'write') {
+    systemInstruction =
+      'Draft a clear, well-structured email body based on the user’s instructions and subject. Return only the email body.';
+    input = `Subject: ${params.subject || ''}\nInstructions: ${params.prompt || params.text}\nExisting draft:\n${params.text}`;
+  } else if (params.action === 'translate') {
+    const lang = params.targetLanguage || 'Hindi';
+    systemInstruction = `Translate this email accurately into ${lang} while preserving formatting and tone. Return only the translated text.`;
+  } else if (params.action === 'tone') {
+    const tone = params.tone || 'professional';
+    systemInstruction = `Rewrite this email with a ${tone} tone while keeping all facts intact. Return only the rewritten email body.`;
   }
 
-  try {
-    const result = await summarizeEmail(subject || '', bodyText);
-    res.json(result);
-  } catch (err) {
-    console.error('AI summarize error:', err);
-    res.status(502).json({ error: 'Failed to summarize email.' });
-  }
-});
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction: systemInstruction,
+    input: input.slice(0, 8000),
+    store: false,
+  });
 
-router.post('/assist', async (req: AuthenticatedRequest, res) => {
-  const gate = await ensureAiEnabled(req.auth!.userId);
-  if (!gate.ok) {
-    res.status(gate.status!).json({ error: gate.error });
-    return;
+  return (interaction.output_text || '').trim();
+}
+
+export async function analyzePhishingAndPriority(params: {
+  fromAddress: string;
+  subject: string;
+  bodyText: string;
+}): Promise<{
+  phishingRisk: 'low' | 'medium' | 'high';
+  phishingReason: string;
+  priority: 'primary' | 'updates' | 'promotions' | 'social' | 'forums';
+  isUrgent: boolean;
+}> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('GEMINI_NOT_CONFIGURED');
   }
 
-  const { action, text, subject, targetLanguage, tone, prompt } = (req.body || {}) as {
-    action?: 'grammar' | 'write' | 'translate' | 'tone';
-    text?: string;
-    subject?: string;
-    targetLanguage?: string;
-    tone?: string;
-    prompt?: string;
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction:
+      'Analyze this email for phishing indicators (spoofing, urgent credential requests, suspicious links) and classify its category and urgency.',
+    input: `From: ${params.fromAddress}\nSubject: ${params.subject}\nBody:\n${params.bodyText.slice(0, 6000)}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          phishingRisk: { type: 'string', enum: ['low', 'medium', 'high'] },
+          phishingReason: { type: 'string' },
+          priority: {
+            type: 'string',
+            enum: ['primary', 'updates', 'promotions', 'social', 'forums'],
+          },
+          isUrgent: { type: 'boolean' },
+        },
+        required: ['phishingRisk', 'phishingReason', 'priority', 'isUrgent'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(interaction.output_text || '{}') as {
+    phishingRisk?: 'low' | 'medium' | 'high';
+    phishingReason?: string;
+    priority?: 'primary' | 'updates' | 'promotions' | 'social' | 'forums';
+    isUrgent?: boolean;
   };
 
-  if (!action || (!text?.trim() && !prompt?.trim())) {
-    res.status(400).json({ error: 'Action and text or prompt are required.' });
-    return;
-  }
-
-  try {
-    const resultText = await transformEmailDraft({
-      action,
-      text: text || '',
-      subject,
-      targetLanguage,
-      tone,
-      prompt,
-    });
-    res.json({ text: resultText });
-  } catch (err) {
-    console.error('AI assist error:', err);
-    res.status(502).json({ error: 'Failed to run AI writing assistant.' });
-  }
-});
-
-router.post('/analyze', async (req: AuthenticatedRequest, res) => {
-  const gate = await ensureAiEnabled(req.auth!.userId);
-  if (!gate.ok) {
-    res.status(gate.status!).json({ error: gate.error });
-    return;
-  }
-
-  const { emailId, fromAddress, subject, bodyText } = (req.body || {}) as {
-    emailId?: number;
-    fromAddress?: string;
-    subject?: string;
-    bodyText?: string;
+  return {
+    phishingRisk: parsed.phishingRisk || 'low',
+    phishingReason: parsed.phishingReason || 'No suspicious indicators detected.',
+    priority: parsed.priority || 'primary',
+    isUrgent: Boolean(parsed.isUrgent),
   };
-
-  if (!bodyText?.trim()) {
-    res.status(400).json({ error: 'Email content is required for analysis.' });
-    return;
-  }
-
-  try {
-    const analysis = await analyzePhishingAndPriority({
-      fromAddress: fromAddress || '',
-      subject: subject || '',
-      bodyText,
-    });
-
-    if (emailId) {
-      await db.query(
-        `UPDATE emails SET ai_priority = $1, ai_phishing_risk = $2, ai_phishing_reason = $3
-         WHERE id = $4 AND owner_user_id = $5`,
-        [analysis.priority, analysis.phishingRisk, analysis.phishingReason, emailId, req.auth!.userId]
-      );
-    }
-
-    res.json(analysis);
-  } catch (err) {
-    console.error('AI analyze error:', err);
-    res.status(502).json({ error: 'Failed to analyze email security and priority.' });
-  }
-});
-
-export default router;
+}
